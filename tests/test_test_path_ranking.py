@@ -126,3 +126,80 @@ def test_semantic_search_widens_past_a_pool_of_only_tests():
         )
 
     assert result[0]["file"] == "src/auth.py"
+
+
+def test_hybrid_ast_pool_widens_past_a_pool_of_only_tests():
+    # retrieve() asks _ast_faiss_retrieve for top_k * 2 candidates. With
+    # more than 2 * top_k test symbols ahead of the implementation, the
+    # hybrid path must keep collecting until it reaches non-test symbols
+    # (or the index is exhausted), like semantic_search_code does.
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+
+    from intelligence.retrieval.hybrid import HybridRetriever
+
+    top_k = 5
+    meta = [
+        {
+            "name": f"test_auth_{i}",
+            "type": "FUNCTION",
+            "file": "tests/test_auth.py",
+            "start_line": i + 1,
+            "docstring": "",
+        }
+        for i in range(2 * top_k + 1)
+    ]
+    meta.append({
+        "name": "login",
+        "type": "FUNCTION",
+        "file": "src/auth.py",
+        "start_line": 1,
+        "docstring": "",
+    })
+    # Enough further non-test symbols that the first fetch (2 * k) still
+    # holds fewer than k non-test symbols, so widening has to happen.
+    meta.extend(
+        {
+            "name": f"helper_{i}",
+            "type": "FUNCTION",
+            "file": "src/helpers.py",
+            "start_line": i + 1,
+            "docstring": "",
+        }
+        for i in range(15)
+    )
+    distances = [0.02 * i for i in range(len(meta))]
+
+    def fake_search(_query_batch, fetch_k):
+        ids = list(range(min(fetch_k, len(meta))))
+        return (
+            np.array([[distances[i] for i in ids]], dtype="float32"),
+            np.array([ids], dtype="int64"),
+        )
+
+    retriever = HybridRetriever.__new__(HybridRetriever)
+    retriever.indexer = MagicMock()
+    retriever.indexer.faiss_index.ntotal = len(meta)
+    retriever.indexer.faiss_index.search.side_effect = fake_search
+    retriever.indexer.faiss_meta = meta
+
+    with patch(
+        "intelligence.retrieval.hybrid.tombstones"
+    ) as tombstones:
+        tombstones.hidden.return_value = set()
+        result = retriever._ast_faiss_retrieve(
+            np.zeros(384, dtype="float32"),
+            top_k * 2,
+            "how does authentication work?",
+        )
+        # A test query keeps the old behaviour: stop at k candidates.
+        test_result = retriever._ast_faiss_retrieve(
+            np.zeros(384, dtype="float32"),
+            top_k * 2,
+            "where are the auth tests?",
+        )
+
+    assert "src/auth.py::login" in {r["_id"] for r in result}
+    assert len(test_result) == top_k * 2
+    assert "src/auth.py::login" not in {r["_id"] for r in test_result}

@@ -42,7 +42,11 @@ from core.vector_db.adapter import is_user_memory
 from data.memory.circuit_breaker import CircuitOpenError
 from data.memory.embeddings import encode_with_timeout
 from data.memory.episodic_memory import get_history
-from intelligence.retrieval.ranking import downweight_test_score
+from intelligence.retrieval.ranking import (
+    downweight_test_score,
+    is_test_path,
+    query_mentions_tests,
+)
 from core.vector_db.local_vector_db import LocalVectorDB
 
 from core.config.paths import get_path
@@ -323,7 +327,9 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         # 3. AST FAISS semantic search — works on fresh repos with no stored memories.
         #    This is the primary code-search path when the semantic memory is cold.
-        ast_faiss_candidates = self._ast_faiss_retrieve(query_vector, top_k * 2)
+        ast_faiss_candidates = self._ast_faiss_retrieve(
+            query_vector, top_k * 2, query
+        )
 
         # 4. merge + dedup (AST exact overrides FAISS when same symbol; vector_score
         #    from FAISS is promoted to exact candidates that had score=0.0)
@@ -448,7 +454,9 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                     })
         return results
 
-    def _ast_faiss_retrieve(self, query_vector: np.ndarray, k: int) -> list[dict]:
+    def _ast_faiss_retrieve(
+        self, query_vector: np.ndarray, k: int, query: str = ""
+    ) -> list[dict]:
         """
         Semantic FAISS search over AST-indexed code symbols.
 
@@ -458,11 +466,43 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
 
         Results use source="ast" and the same text format as _ast_retrieve so they
         flow correctly through context_pack's window-extraction and confidence gate.
+
+        For a query that is not about tests, collection keeps widening past
+        test symbols until there are k non-test symbols or the index is
+        exhausted, as semantic_search_code does; otherwise tests can fill
+        the whole candidate pool and the implementing symbol further down
+        the index is never read (issue #503).
         """
         if self.indexer.faiss_index is None or self.indexer.faiss_index.ntotal == 0:
             return []
 
-        fetch_k = min(k * 2, self.indexer.faiss_index.ntotal)
+        ntotal = self.indexer.faiss_index.ntotal
+        fetch_k = min(k * 2, ntotal)
+        while True:
+            results = self._ast_faiss_collect(query_vector, k, query, fetch_k)
+            if fetch_k >= ntotal:
+                return results
+            if query_mentions_tests(query):
+                enough = len(results) >= k
+            else:
+                # Counting test symbols here would stop widening while the
+                # pool is still all tests (issue #503).
+                enough = (
+                    sum(
+                        1
+                        for r in results
+                        if not is_test_path(r["_id"].split("::", 1)[0])
+                    )
+                    >= k
+                )
+            if enough:
+                return results
+            fetch_k = min(fetch_k * 2, ntotal)
+
+    def _ast_faiss_collect(
+        self, query_vector: np.ndarray, k: int, query: str, fetch_k: int
+    ) -> list[dict]:
+        """Collect up to the widening rule from one FAISS fetch of fetch_k."""
         distances, ids = self.indexer.faiss_index.search(
             np.array([query_vector], dtype="float32"), fetch_k
         )
@@ -470,6 +510,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         results: list[dict] = []
         seen: set[str] = set()
         gone = tombstones.hidden()
+        non_test = 0
         for dist, fid in zip(distances[0], ids[0]):
             if fid < 0 or fid >= len(self.indexer.faiss_meta):
                 continue
@@ -505,7 +546,14 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
                 "_bkey": behaviour_key(name, file_path),
                 "_crawl_weight": crawl_weight,
             })
-            if len(results) >= k:
+            if not is_test_path(file_path):
+                non_test += 1
+            # Stop at k candidates, but for a non-test query only once k of
+            # them are non-test symbols; the caller widens fetch_k and
+            # re-collects when this fetch runs out first (issue #503).
+            if len(results) >= k and (
+                query_mentions_tests(query) or non_test >= k
+            ):
                 break
 
         return results
